@@ -1,5 +1,6 @@
 # סודות ומידע פרטי - לעולם לא להעלות ל-GitHub
 config.json
+github_token.txt
 userdata.json
 error.log
 backups/

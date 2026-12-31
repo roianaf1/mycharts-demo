@@ -21,7 +21,9 @@ Rules (agreed with the user):
 - If the PC was off: completed days are caught up from daily bars. Existing positions get stops,
   targets, earnings exits and VOO buys. New stock positions are NOT opened on historical data.
 """
+import base64
 import bisect
+import hashlib
 import json
 import os
 import re
@@ -88,6 +90,11 @@ HIST_TRIM_BARS = 320
 TICK_SEC = int(os.environ.get("DEMO_TICK", "10"))          # idle / closed market check
 LIVE_TICK_SEC = int(os.environ.get("DEMO_LIVE_TICK", "3"))  # regular session: near real time
 ROLE_POLL_SEC = 10
+GH_REPO = os.environ.get("DEMO_GH_REPO") or "roianaf1/mycharts-demo"
+GH_API = "https://api.github.com"
+LEASE_SEC = 120                                # PC heartbeat to the shared repo
+LEASE_TTL = 300                                # the lease stays valid this long after a heartbeat
+SYNC_PULL_SEC = 30                             # how often the PC checks GitHub for a newer state
 EX_SYMS = {"NASDAQ", "NYSE", "AMEX"}
 SYM_FILTER = re.compile(r"^[A-Z]{1,5}([.-][A-Z])?$")
 NAME_EXCLUDE = re.compile(r"\b(preferred|warrant|warrants|rights?|notes?\s+due|when[-\s]?issued)\b", re.I)
@@ -101,6 +108,7 @@ _STARTED = []
 _CACHE_MEM = {"key": None, "c": None}
 _TRADER_ROLE = {"f": None}
 _LIVE_FLAG = {"live": False}
+_SYNC = {"digest": None, "t_hb": 0.0, "t_pull": 0.0, "lease_sha": None, "state_sha": None, "err": ""}
 _CACHE_READY = {"day": None}
 _CACHE_FAIL = {"comp": None, "t": 0.0, "msg": ""}
 
@@ -1603,6 +1611,200 @@ def process_completed_days(st, cache, cal, tstart, comp):
     return len(missed)
 
 
+# ---------------------------------------------------------------- cloud sync (PC <-> GitHub Actions)
+# One shared demo_state.json lives in the public GitHub repo. While the PC worker runs it keeps a
+# lease file (pc_lease.json) fresh, so the cloud workflow skips trading. When the PC is off the
+# lease expires and the cloud takes over. On start (and every SYNC_PULL_SEC) the PC adopts the
+# repo state when it is newer.
+_SYNC_KEYS = ("main", "voo", "positions", "journal", "events", "done_days", "plan_date", "plan",
+              "plan_built", "sold_today", "next_id", "errors", "trade_start", "universe_count")
+
+
+def _gh_token():
+    t = (os.environ.get("DEMO_GH_TOKEN") or "").strip()
+    if t:
+        return t
+    try:
+        with open(os.path.join(BASE, "github_token.txt"), encoding="utf-8") as f:
+            t = f.read().strip()
+        if t:
+            return t
+    except OSError:
+        pass
+    try:
+        c = _read_json(os.path.join(BASE, "config.json"), {})
+        return str(c.get("gh_token") or c.get("github_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def _gh_req(method, path, payload=None, timeout=20):
+    tok = _gh_token()
+    if not tok:
+        raise DemoError("no GitHub token")
+    url = "%s/repos/%s/contents/%s" % (GH_API, GH_REPO, urllib.parse.quote(path))
+    if method == "GET":
+        url += "?ref=main&t=%d" % int(time.time())
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": "Bearer " + tok,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "MyCharts-Demo",
+        "Content-Type": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def _gh_get_file(path):
+    try:
+        d = _gh_req("GET", path)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, None
+        raise
+    raw = (d.get("content") or "").replace("\n", "")
+    return d.get("sha"), base64.b64decode(raw).decode("utf-8")
+
+
+def _gh_put_file(path, text, sha, message):
+    payload = {"message": message, "branch": "main",
+               "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+    if sha:
+        payload["sha"] = sha
+    d = _gh_req("PUT", path, payload)
+    return (d.get("content") or {}).get("sha")
+
+
+def _sync_digest(st):
+    raw = json.dumps({k: (st or {}).get(k) for k in _SYNC_KEYS}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _sync_window(utc=None):
+    utc = utc or now_utc()
+    return utc.weekday() < 5 and 12 <= utc.hour <= 22
+
+
+def sync_heartbeat(force=False):
+    if not _gh_token():
+        return False
+    now = time.time()
+    if not force and now - _SYNC["t_hb"] < LEASE_SEC:
+        return True
+    body = json.dumps({"owner": "pc", "until": ziso(now_utc() + timedelta(seconds=LEASE_TTL)),
+                       "updated": ziso()}, ensure_ascii=False)
+    for attempt in range(2):
+        try:
+            sha, _ = _gh_get_file("pc_lease.json")
+            _SYNC["lease_sha"] = _gh_put_file("pc_lease.json", body, sha, "PC worker active")
+            _SYNC.update(t_hb=now, err="")
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and attempt == 0:
+                time.sleep(0.4)
+                continue
+            _SYNC["err"] = "lease: HTTP %s" % e.code
+        except Exception as e:
+            _SYNC["err"] = "lease: %s" % str(e)[:120]
+            break
+    return False
+
+
+def sync_pull(force=False):
+    """Adopt the shared state from GitHub when it is newer than the local one."""
+    if not _gh_token():
+        return False
+    now = time.time()
+    if not force and now - _SYNC["t_pull"] < SYNC_PULL_SEC:
+        return False
+    _SYNC["t_pull"] = now
+    try:
+        sha, text = _gh_get_file("demo_state.json")
+        if not text:
+            return False
+        remote = json.loads(text)
+        if not isinstance(remote, dict) or "main" not in remote:
+            return False
+        with LOCK:
+            local = load_state()
+            if _sync_digest(remote) == _sync_digest(local):
+                _SYNC.update(state_sha=sha, digest=_sync_digest(local), err="")
+                return False
+            if str(remote.get("last_tick") or "") > str(local.get("last_tick") or ""):
+                _backup(STATE_PATH, "demo_state.json")
+                _atomic_write(STATE_PATH, remote)
+                adopted = load_state()
+                event(adopted, "המצב עודכן מהענן (המחשב היה כבוי או מנותק).")
+                save_state(adopted)
+                _SYNC.update(state_sha=sha, digest=_sync_digest(adopted), err="")
+                return True
+            _SYNC["state_sha"] = sha
+    except Exception as e:
+        _SYNC["err"] = "pull: %s" % str(e)[:120]
+    return False
+
+
+def sync_push(st=None, force=False):
+    """Send the local state to GitHub after the accounting changed."""
+    if not _gh_token():
+        return False
+    st = st if st is not None else load_state()
+    dg = _sync_digest(st)
+    if not force and dg == _SYNC["digest"]:
+        return False
+    text = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
+    for attempt in range(2):
+        try:
+            sha, remote_text = _gh_get_file("demo_state.json")
+            if remote_text:
+                try:
+                    rem = json.loads(remote_text)
+                    if (str(rem.get("last_tick") or "") > str(st.get("last_tick") or "")
+                            and _sync_digest(rem) != dg):
+                        _SYNC["t_pull"] = 0.0      # cloud wrote a newer state; pull it next tick
+                        return False
+                except ValueError:
+                    pass
+            _SYNC["state_sha"] = _gh_put_file("demo_state.json", text, sha, "Update demo trading state")
+            _SYNC.update(digest=dg, err="")
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and attempt == 0:
+                time.sleep(0.5)
+                continue
+            _SYNC["err"] = "push: HTTP %s" % e.code
+        except Exception as e:
+            _SYNC["err"] = "push: %s" % str(e)[:120]
+            break
+    return False
+
+
+def sync_startup():
+    _SYNC.update(digest=None, t_hb=0.0, t_pull=0.0, err="")
+    if not _gh_token():
+        return
+    try:
+        sync_pull(force=True)
+    except Exception:
+        pass
+    sync_heartbeat(force=True)
+
+
+def sync_before_tick():
+    if not _gh_token() or not _sync_window():
+        return
+    sync_heartbeat()
+    sync_pull()
+
+
+def sync_after_tick():
+    if not _gh_token() or not _sync_window():
+        return
+    sync_push()
+
+
 # ---------------------------------------------------------------- main tick
 def tick():
     with LOCK:
@@ -1731,9 +1933,12 @@ def tick_loop(interval=None, wait_role=False):
         if not wait_role:
             return              # another process is already trading (worker or app)
         time.sleep(ROLE_POLL_SEC)
+    sync_startup()
     while True:
         try:
+            sync_before_tick()
             tick()
+            sync_after_tick()
         except Exception as e:
             log_error_state("tick: %s" % e)
         time.sleep(LIVE_TICK_SEC if _LIVE_FLAG["live"] else interval)

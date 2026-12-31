@@ -32,7 +32,30 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Check if the PC worker is active
+        id: lease
+        run: |
+          python - <<'PY'
+          import datetime, json, os
+          active = False
+          if os.path.exists("pc_lease.json"):
+              try:
+                  d = json.load(open("pc_lease.json", encoding="utf-8"))
+                  until = datetime.datetime.fromisoformat(d["until"].replace("Z", "+00:00"))
+                  left = (until - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                  active = left > 20
+              except Exception:
+                  active = False
+          if active:
+              print("PC worker is active - cloud skips this run")
+          else:
+              print("PC worker is off - cloud trades")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("active=%s\n" % ("true" if active else "false"))
+          PY
+
       - name: Restore market cache
+        if: steps.lease.outputs.active != 'true'
         uses: actions/cache/restore@v4
         with:
           path: demo_cache.json
@@ -41,9 +64,11 @@ jobs:
             demo-cache-
 
       - name: Install Python packages
+        if: steps.lease.outputs.active != 'true'
         run: python -m pip install --quiet requests
 
       - name: Run demo trader
+        if: steps.lease.outputs.active != 'true'
         env:
           ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
           ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
@@ -52,14 +77,14 @@ jobs:
         run: python demo_trader.py run-once
 
       - name: Save market cache
-        if: always()
+        if: always() && steps.lease.outputs.active != 'true'
         uses: actions/cache/save@v4
         with:
           path: demo_cache.json
           key: demo-cache-${{ github.run_id }}
 
       - name: Commit trading state
-        if: always()
+        if: always() && steps.lease.outputs.active != 'true'
         run: |
           git config user.name "MyCharts Demo Bot"
           git config user.email "actions@users.noreply.github.com"

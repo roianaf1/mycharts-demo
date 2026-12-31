@@ -11,3 +11,5 @@ demo_state.json.lock
 demo_cache.json.tmp
 demo_state.json.tmp
 logos_cache/
+
+MyCharts/

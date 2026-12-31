@@ -1793,9 +1793,11 @@ def sync_startup():
 
 
 def sync_before_tick():
-    if not _gh_token() or not _sync_window():
+    if not _gh_token():
         return
-    sync_heartbeat()
+    sync_heartbeat()          # lease must stay fresh at all hours while the PC worker runs
+    if not _sync_window():
+        return
     sync_pull()
 
 

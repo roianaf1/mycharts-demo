@@ -1,0 +1,72 @@
+name: MyCharts Demo Trader
+
+# Free cloud check for the demo model. Every run checks the market, updates
+# demo_state.json and commits it back to the repository.
+# Required repository secrets: ALPACA_KEY, ALPACA_SECRET
+on:
+  schedule:
+    # every 10 minutes, Monday-Friday, from 13:10 to 21:50 UTC (covers US market hours in winter and summer)
+    - cron: "10-59/10 13-21 * * 1-5"
+    - cron: "0,10,20,30,40,50 22 * * 1-5"
+    # after the close: final catch-up with closing data
+    - cron: "35 22 * * 1-5"
+  workflow_dispatch:
+
+concurrency:
+  group: demo-trader
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore market cache
+        uses: actions/cache/restore@v4
+        with:
+          path: demo_cache.json
+          key: demo-cache-${{ github.run_id }}
+          restore-keys: |
+            demo-cache-
+
+      - name: Install Python packages
+        run: python -m pip install --quiet requests
+
+      - name: Run demo trader
+        env:
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          DEMO_STATE_PATH: demo_state.json
+          DEMO_CACHE_PATH: demo_cache.json
+        run: python demo_trader.py run-once
+
+      - name: Save market cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: demo_cache.json
+          key: demo-cache-${{ github.run_id }}
+
+      - name: Commit trading state
+        if: always()
+        run: |
+          git config user.name "MyCharts Demo Bot"
+          git config user.email "actions@users.noreply.github.com"
+          if [ -f demo_state.json ]; then
+            git add demo_state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update demo trading state"
+              git push
+            fi
+          fi

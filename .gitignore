@@ -1,0 +1,13 @@
+# סודות ומידע פרטי - לעולם לא להעלות ל-GitHub
+config.json
+userdata.json
+error.log
+backups/
+.cloud-attachments/
+.freebuff/
+__pycache__/
+*.pyc
+demo_state.json.lock
+demo_cache.json.tmp
+demo_state.json.tmp
+logos_cache/
